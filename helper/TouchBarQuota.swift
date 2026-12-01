@@ -4,7 +4,7 @@
 // Files in <dir>, shared with the touchbar-quota mod:
 //   status.json    the figures, written by the mod at each measure (read here)
 //   question.json  a question Claude is asking, written by the mod (read here)
-//   inbox.json     what the person tapped: an answer or /clear (written here)
+//   inbox.json     what the person tapped: an answer or New session (written here)
 // One instance at a time (flock on <dir>/helper.lock).
 //
 // The Control Strip and system-modal Touch Bar use private AppKit/DFRFoundation
@@ -105,6 +105,11 @@ struct Status: Decodable {
   let rateLimits: [Limit]?
   let contextPercent: Double?
   let costUSD: Double?
+  // "open": the desktop app, one tap opens a new session here; "clear": the
+  // terminal, two taps and the mod runs /clear. Absent from older mods.
+  let newSession: String?
+  // The folder the new session opens in; nil for none.
+  let folder: String?
 
   func limit(_ kind: String) -> Limit? { rateLimits?.first { $0.kind == kind } }
 }
@@ -149,15 +154,17 @@ private let isoPlain = ISO8601DateFormatter()
 // MARK: - Strings (French when macOS is, English otherwise; TOUCHBAR_QUOTA_LANG overrides)
 
 struct Strings {
-  let fiveHour, sevenDay, spend, context, day, reset, newSession, confirm, ok: String
+  let fiveHour, sevenDay, spend, context, day, reset, newSession, confirm, opening, ok: String
   static let current: Strings = {
     let lang = ProcessInfo.processInfo.environment["TOUCHBAR_QUOTA_LANG"]
       ?? Locale.preferredLanguages.first ?? "en"
     return lang.hasPrefix("fr")
       ? Strings(fiveHour: "5 h", sevenDay: "7 j", spend: "Budget", context: "Contexte", day: "j",
-                reset: "reset", newSession: "＋ Nouvelle session", confirm: "Retoucher pour /clear", ok: "Valider")
+                reset: "reset", newSession: "＋ Nouvelle session", confirm: "Retoucher pour /clear",
+                opening: "Ouverture…", ok: "Valider")
       : Strings(fiveHour: "5 h", sevenDay: "7 d", spend: "Spend", context: "Context", day: "d",
-                reset: "reset", newSession: "＋ New session", confirm: "Tap again to /clear", ok: "Done")
+                reset: "reset", newSession: "＋ New session", confirm: "Tap again to /clear",
+                opening: "Opening…", ok: "Done")
   }()
 }
 let L = Strings.current
@@ -332,11 +339,36 @@ final class Controller: NSObject, NSTouchBarDelegate {
     setControlStripPresence(Self.trayId, true)
   }
 
-  // MARK: New session (/clear), two taps
+  // MARK: New session: one tap in the desktop app, two taps for /clear
 
   private var isClearArmed = false
 
+  // An older mod writes no mode: the engine that started us says where we are.
+  private var opensSession: Bool {
+    if let mode = status?.newSession { return mode == "open" }
+    return ProcessInfo.processInfo.environment["CLAUDE_CODE_ENTRYPOINT"] == "claude-desktop"
+  }
+
+  // The app's own link for a new Code session (what its Finder service uses).
+  private func openNewSessionInApp() {
+    var c = URLComponents()
+    c.scheme = "claude"
+    c.host = "code"
+    c.path = "/new"
+    c.queryItems = (status?.folder.map { [URLQueryItem(name: "folder", value: $0)] } ?? [])
+      + [URLQueryItem(name: "source", value: "desktop_action")]
+    if let url = c.url { NSWorkspace.shared.open(url) }
+  }
+
   @objc func newSessionTapped() {
+    if opensSession {
+      // Opening a session loses nothing: no confirmation, a moment of feedback.
+      openNewSessionInApp()
+      newSession.title = L.opening
+      newSession.bezelColor = claudeOrange
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.disarmClear() }
+      return
+    }
     guard isClearArmed else {
       isClearArmed = true
       newSession.title = L.confirm

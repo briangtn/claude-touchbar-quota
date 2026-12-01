@@ -7,7 +7,7 @@ import type { EngineInterface, Register, SessionContextUsage, SessionCost, Sessi
 // first use) share three files in ~/.claude/touchbar-quota:
 //   status.json    figures and session id, written here at each measure
 //   question.json  the question Claude is asking, written here
-//   inbox.json     what was tapped (an answer, or /clear), written by the helper
+//   inbox.json     what was tapped (an answer, or New session), written by the helper
 // One helper serves every session; the latest measure wins the meters, and
 // each session acts only on the taps addressed to it.
 
@@ -99,21 +99,43 @@ async function startHelper($: EngineInterface): Promise<void> {
   void runHelper($, p)
 }
 
+// In the desktop app a /clear run by a mod is not shown: the old conversation
+// stays on screen while Claude has forgotten it. There the helper opens a real
+// new session itself, through the app's own link, in the folder named here.
+async function isDesktopApp($: EngineInterface): Promise<boolean> {
+  return (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) === 'claude-desktop'
+}
+
 async function writeStatus($: EngineInterface, f: Figures): Promise<void> {
   const p = await paths($)
+  const isDesktop = await isDesktopApp($)
+  const cwd = isDesktop ? await $.session.cwd() : ''
   const status = {
     updatedAt: await $.clock.now(),
     sessionId: await $.session.id(),
     rateLimits: f.rateLimits,
     contextPercent: f.context.percent ?? null,
     costUSD: f.cost?.usd ?? null,
+    // 'open': one tap and the helper opens a new session in the app;
+    // 'clear': two taps and this mod runs /clear.
+    newSession: isDesktop ? 'open' : 'clear',
+    // Where the new session opens; none for the app's throwaway workspaces.
+    folder: isDesktop && !cwd.includes('/Application Support/Claude/scratch-workspaces/') ? cwd : null,
   }
   await $.fs.write(p.status, JSON.stringify(status))
 }
 
+// Terminal: /clear, then the new session id goes to status.json, so the next
+// tap reaches it before any new measure. The desktop app never sends this.
+async function newSession($: EngineInterface): Promise<void> {
+  if (await isDesktopApp($)) return
+  await $.command.run({ command: 'clear' })
+  await writeStatus($, await $.session.usage()).catch(() => {})
+}
+
 // Reads what the helper wrote since the last look, and acts on it when it is
 // addressed to this session: an answer wakes its waiting question, a clear
-// runs /clear.
+// (New session, in a terminal) runs /clear.
 async function pollInbox($: EngineInterface): Promise<void> {
   if (inbox.isPolling) return
   inbox.isPolling = true
@@ -130,7 +152,7 @@ async function pollInbox($: EngineInterface): Promise<void> {
     if (entry.action === 'answer' && entry.questionId && entry.answers) {
       inbox.waiters.get(entry.questionId)?.(entry.answers)
     } else if (entry.action === 'clear') {
-      await $.command.run({ command: 'clear' })
+      await newSession($)
     }
   } catch (err) {
     $.ui.log(`touchbar-quota: inbox: ${String(err)}`, { to: 'debug' })

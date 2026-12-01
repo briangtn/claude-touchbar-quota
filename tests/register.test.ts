@@ -9,14 +9,15 @@ type File = { text: string; mtimeMs: number }
 
 // The machine beneath the mod: a folder in memory, a helper that stays up,
 // one session S1 on macOS.
-function world(on: On, platform = 'macos') {
+function world(on: On, platform = 'macos', env: Record<string, string> = {}) {
   const files = new Map<string, File>()
   const spawned: string[][] = []
   const commands: string[] = []
   const ran: string[][] = []
   let tick = 10
 
-  on('env.get', () => ({ value: '/home/t' }))
+  on('env.get', (_, e) => ({ value: env[e.name] ?? (e.name === 'HOME' ? '/home/t' : undefined) }))
+  on('session.cwd', () => ({ value: '/Users/t/code/app' }) as never)
   on('fs.exists', (_, e) => ({ value: files.has(e.path) || !e.path.endsWith('.json') }))
   on('fs.stat', (_, e) => ({
     value: { kind: 'file', size: 1, mtimeMs: files.get(e.path)?.mtimeMs ?? (e.path.endsWith('.swift') ? 1 : 2) },
@@ -155,11 +156,13 @@ test('a free-text question stays on screen only', async ($, on) => {
   expect(files.has(QUESTION)).toBe(false)
 })
 
-test('New session runs /clear in the session it names, only there', async ($, on) => {
+test('in a terminal, New session runs /clear in the session it names, only there', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000 })
-  const { commands, tap } = world(on)
+  const { commands, files, tap } = world(on)
 
   await $.session.start(start)
+  expect(JSON.parse(files.get(`${DIR}/status.json`)!.text).newSession).toBe('clear')
+
   tap({ seq: 5_000, sessionId: 'S2', action: 'clear' })
   await clock.advance(400)
   expect(commands).toEqual([])
@@ -171,6 +174,20 @@ test('New session runs /clear in the session it names, only there', async ($, on
   tap({ seq: 500, sessionId: 'S1', action: 'clear' }) // older than the session
   await clock.advance(400)
   expect(commands).toEqual(['clear'])
+})
+
+test('in the desktop app, the helper is told to open a session in this folder, never to /clear', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000 })
+  const { commands, files, tap } = world(on, 'macos', { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
+
+  await $.session.start(start)
+  const status = JSON.parse(files.get(`${DIR}/status.json`)!.text)
+  expect(status.newSession).toBe('open')
+  expect(status.folder).toBe('/Users/t/code/app')
+
+  tap({ seq: 6_000, sessionId: 'S1', action: 'clear' }) // an older helper
+  await clock.advance(400)
+  expect(commands).toEqual([]) // the app would not show it
 })
 
 test('off macOS it writes nothing and starts nothing', async ($, on) => {

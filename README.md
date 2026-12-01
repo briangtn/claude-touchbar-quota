@@ -9,7 +9,7 @@
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-2.1.331%2B-d97757?logo=anthropic&logoColor=white)](https://claude.com/claude-code)
 [![Mod](https://img.shields.io/badge/type-function%20hooks%20mod-262626)](#install)
 [![macOS](https://img.shields.io/badge/macOS-Touch%20Bar-999999?logo=apple&logoColor=white)](#requirements)
-[![Tests](https://img.shields.io/badge/tests-7%20passing-3fb950)](tests/register.test.ts)
+[![Tests](https://img.shields.io/badge/tests-8%20passing-3fb950)](tests/register.test.ts)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4493f8)](LICENSE)
 
 [Install](#install) · [What it shows](#what-it-shows) · [Claude's questions](#claudes-questions) · [Using it](#using-it) · [How it works](#how-it-works) · [Develop](#develop)
@@ -60,7 +60,7 @@ The full view takes the whole Touch Bar, Control Strip included, as soon as a se
 | **5 h**           | the rolling 5-hour usage window of your plan      | time until it resets |
 | **7 d**           | the weekly window                                 | time until it resets |
 | **Context**       | how full the current session's context window is |                      |
-| **＋ New session** | `/clear` in the session on display: tap, then tap again within 3 s to confirm | |
+| **＋ New session** | Desktop app: one tap opens a new Code session in the same folder. Terminal: `/clear` in the session on display, tap then tap again within 3 s to confirm | |
 
 Each bar fills with its percentage and turns orange at 70 %, red at 90 %:
 
@@ -106,7 +106,7 @@ graph LR
 - The mod hooks `session.measure`, which the engine fires after every turn and whenever a rate-limit window moves by a point, and writes the figures and the session id to `status.json`.
 - A mod has no access to AppKit, so the drawing is done by `helper/TouchBarQuota.swift`, a single AppKit file with no dependencies. The mod compiles it on first use and keeps it running with `$.process.spawn`.
 - **Questions**: a `tool.call` hook on `AskUserQuestion` writes the choices to `question.json`, then races the dialog (`next(e)`) against the Touch Bar. A tap lands in `inbox.json`; the hook answers the tool with `{ result }` while the dialog is still pending, which aborts it.
-- **New session**: the second tap writes a `clear` to `inbox.json`, addressed to the session on display, whose mod runs `/clear` through `$.command.run`.
+- **New session**: in the desktop app the helper opens `claude://code/new?folder=…` itself, the app's own link for a new Code session, in the folder `status.json` names (a `/clear` run by a mod is not shown there: the old conversation would stay on screen). In a terminal the second tap writes a `clear` to `inbox.json`, addressed to the session on display, whose mod runs `/clear` through `$.command.run` and writes the new session id to `status.json` at once.
 - One helper serves every open session (a lock file keeps it single). The latest measure wins the meters; each session only acts on the taps addressed to its own id. The helper quits with the session that started it; another open session starts a new one at its next measure.
 - The full-width view and the Control Strip item use the private `DFRFoundation` / `NSTouchBar` calls that [MTMR](https://github.com/Toxblh/MTMR) and [Pock](https://github.com/pock/pock) rely on, looked up at run time: nothing private is linked.
 
@@ -119,7 +119,7 @@ graph LR
 | No Touch Bar, or not macOS                             | the mod does nothing                                                |
 | API key instead of a subscription                      | no 5 h / 7 d figures: the Control Strip item shows the context fill |
 | Several sessions at once                               | quotas are the account's, so they agree; context and New session follow the session that measured last |
-| New session in the desktop app                         | `/clear` starts the conversation over in the same session; it does not add one to the sidebar |
+| New session in the desktop app                         | opens a new session in the sidebar, in the same folder (none for the app's temporary folders); the current one stays as it is |
 | A free-text or number question, or a question's preview | answered on screen only                                            |
 | Very long question text                                | cut to two lines: the dialog on screen has it whole                 |
 | The full view is up                                    | it covers other apps' Touch Bar controls until you fold it          |
@@ -142,7 +142,7 @@ The folder is watched by Claude Code when loaded with `--plugin-dir`: an edit to
 | ---------------------------- | ---------------------------------------------------------------------------- |
 | `hooks/register.ts`          | the measure, `AskUserQuestion` and `/touchbar` hooks, the inbox, the helper's life |
 | `helper/TouchBarQuota.swift` | the native helper: Control Strip item, full-width view, questions            |
-| `tests/register.test.ts`     | status, helper started once, `/touchbar`, both ways of answering, text questions, `/clear` routing, off macOS |
+| `tests/register.test.ts`     | status, helper started once, `/touchbar`, both ways of answering, text questions, New session routing (terminal and desktop app), off macOS |
 
 Signals drive the helper from a shell too: `pkill -USR1 -f TouchBarQuota` opens the view, `-USR2` folds it. A test build (`swiftc -D DEBUG`) taps options by itself: `TOUCHBAR_QUOTA_TAP="SQLite;Tests,CI"`.
 
