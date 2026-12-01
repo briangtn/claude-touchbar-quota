@@ -1,11 +1,15 @@
 import type { EngineInterface, Register, SessionContextUsage, SessionCost, SessionRateLimit } from 'claude-code'
 
-// touchbar-quota: puts Claude's usage in the Mac Touch Bar.
+// touchbar-quota: puts Claude's usage on the Mac Touch Bar, with a New session
+// button and Claude's questions answerable from there.
 //
-// The mod writes the figures to ~/.claude/touchbar-quota/status.json each time
-// the engine measures the session, and keeps a small native helper running
-// (helper/TouchBarQuota.swift, compiled on first use) that draws them in the
-// Control Strip. One helper serves every session; the latest measure wins.
+// The mod and a small native helper (helper/TouchBarQuota.swift, compiled on
+// first use) share three files in ~/.claude/touchbar-quota:
+//   status.json    figures and session id, written here at each measure
+//   question.json  the question Claude is asking, written here
+//   inbox.json     what was tapped (an answer, or /clear), written by the helper
+// One helper serves every session; the latest measure wins the meters, and
+// each session acts only on the taps addressed to it.
 
 type Figures = {
   context: SessionContextUsage
@@ -13,12 +17,30 @@ type Figures = {
   cost?: SessionCost
 }
 
-type Paths = { dir: string; bin: string; status: string; src: string }
+type Paths = { dir: string; bin: string; status: string; question: string; inbox: string; src: string }
+
+type Answers = Record<string, string>
+
+type InboxEntry = {
+  seq?: number
+  sessionId?: string
+  action?: 'answer' | 'clear'
+  questionId?: string
+  answers?: Answers
+}
 
 const helper = {
   isRunning: false,
   isUnavailable: false,
   build: undefined as Promise<boolean> | undefined,
+}
+
+// Taps older than this module are not ours to act on.
+const inbox = {
+  lastSeq: 0,
+  lastMtime: 0,
+  isPolling: false,
+  waiters: new Map<string, (answers: Answers) => void>(),
 }
 
 async function paths($: EngineInterface): Promise<Paths> {
@@ -28,6 +50,8 @@ async function paths($: EngineInterface): Promise<Paths> {
     dir,
     bin: `${dir}/TouchBarQuota`,
     status: `${dir}/status.json`,
+    question: `${dir}/question.json`,
+    inbox: `${dir}/inbox.json`,
     src: `${$.plugin.root}/helper/TouchBarQuota.swift`,
   }
 }
@@ -79,11 +103,47 @@ async function writeStatus($: EngineInterface, f: Figures): Promise<void> {
   const p = await paths($)
   const status = {
     updatedAt: await $.clock.now(),
+    sessionId: await $.session.id(),
     rateLimits: f.rateLimits,
     contextPercent: f.context.percent ?? null,
     costUSD: f.cost?.usd ?? null,
   }
   await $.fs.write(p.status, JSON.stringify(status))
+}
+
+// Reads what the helper wrote since the last look, and acts on it when it is
+// addressed to this session: an answer wakes its waiting question, a clear
+// runs /clear.
+async function pollInbox($: EngineInterface): Promise<void> {
+  if (inbox.isPolling) return
+  inbox.isPolling = true
+  try {
+    const p = await paths($)
+    if (!(await $.fs.exists(p.inbox))) return
+    const { mtimeMs } = await $.fs.stat(p.inbox)
+    if (mtimeMs === inbox.lastMtime) return
+    inbox.lastMtime = mtimeMs
+    const entry = JSON.parse(await $.fs.read(p.inbox)) as InboxEntry
+    if (!entry.seq || entry.seq <= inbox.lastSeq) return
+    inbox.lastSeq = entry.seq
+    if (entry.sessionId !== (await $.session.id())) return
+    if (entry.action === 'answer' && entry.questionId && entry.answers) {
+      inbox.waiters.get(entry.questionId)?.(entry.answers)
+    } else if (entry.action === 'clear') {
+      await $.command.run({ command: 'clear' })
+    }
+  } catch (err) {
+    $.ui.log(`touchbar-quota: inbox: ${String(err)}`, { to: 'debug' })
+  } finally {
+    inbox.isPolling = false
+  }
+}
+
+// Takes the question off the Touch Bar, unless another one replaced it.
+async function clearQuestion($: EngineInterface, id: string): Promise<void> {
+  const p = await paths($)
+  const current = (await $.fs.read(p.question).catch(() => '{}')) || '{}'
+  if ((JSON.parse(current) as { id?: string }).id === id) await $.fs.write(p.question, '{}')
 }
 
 export const register: Register = on => {
@@ -98,6 +158,8 @@ export const register: Register = on => {
       name: 'touchbar',
       description: 'Show your Claude quotas full width on the Touch Bar (/touchbar off to fold it)',
     })
+    inbox.lastSeq = await $.clock.now()
+    $.clock.every(300, () => void pollInbox($))
     const usage = await $.session.usage()
     await writeStatus($, usage).catch(() => {})
     void startHelper($).catch(err => $.ui.log(`touchbar-quota: ${String(err)}`, { to: 'debug' }))
@@ -120,5 +182,45 @@ export const register: Register = on => {
       void startHelper($).catch(() => {})
     }
     return next(e)
+  })
+
+  // Claude's multiple-choice questions go to the Touch Bar too. The dialog on
+  // screen and the Touch Bar race: the first answer wins, and answering on the
+  // Touch Bar returns the tool's result here, which closes the dialog.
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    if (e.tool !== 'AskUserQuestion' || helper.isUnavailable || e.answers) return next(e)
+    const isChoiceOnly = e.questions.every(
+      q => ((q as { kind?: string }).kind ?? 'choice') === 'choice' && q.options.length >= 2,
+    )
+    if (!isChoiceOnly) return next(e)
+
+    const id = e.tool_use_id ?? `q${await $.clock.now()}`
+    const p = await paths($)
+    const fromTouchBar = new Promise<Answers>(resolve => inbox.waiters.set(id, resolve))
+    await $.fs.write(p.question, JSON.stringify({
+      id,
+      sessionId: await $.session.id(),
+      questions: e.questions.map(q => ({
+        question: q.question,
+        header: q.header,
+        multiSelect: q.multiSelect,
+        options: q.options.map(o => o.label),
+      })),
+    }))
+    void startHelper($).catch(() => {})
+
+    const onScreen = next(e)
+    onScreen.catch(() => {}) // aborted when the Touch Bar answers first
+    try {
+      const first = await Promise.race([
+        onScreen.then(result => ({ result })),
+        fromTouchBar.then(answers => ({ answers })),
+      ])
+      if ('result' in first) return first.result
+      return { result: { questions: e.questions, answers: first.answers } }
+    } finally {
+      inbox.waiters.delete(id)
+      await clearQuestion($, id).catch(() => {})
+    }
   })
 }

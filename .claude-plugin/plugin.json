@@ -1,7 +1,7 @@
 {
   "name": "touchbar-quota",
   "version": "0.1.0",
-  "description": "Claude's 5-hour and weekly quotas, context fill and session cost, live on the MacBook Pro Touch Bar",
+  "description": "Claude's 5-hour and weekly quotas on the MacBook Pro Touch Bar, a New session button, and Claude's questions answered with one tap",
   "author": {
     "name": "briangtn",
     "url": "https://github.com/briangtn"

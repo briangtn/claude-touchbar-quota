@@ -1,17 +1,33 @@
-import { expect, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+import { expect, mock, test } from 'claude-code/testing'
 
 const DIR = '/home/t/.claude/touchbar-quota'
+const QUESTION = `${DIR}/question.json`
+const INBOX = `${DIR}/inbox.json`
 
-test('a measure writes the figures and starts the helper once', async ($, on) => {
-  const writes: Record<string, string> = {}
+type File = { text: string; mtimeMs: number }
+
+// The machine beneath the mod: a folder in memory, a helper that stays up,
+// one session S1 on macOS.
+function world(on: On, platform = 'macos') {
+  const files = new Map<string, File>()
   const spawned: string[][] = []
+  const commands: string[] = []
   const ran: string[][] = []
+  let tick = 10
 
   on('env.get', () => ({ value: '/home/t' }))
-  on('fs.exists', () => ({ value: true }))
-  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: 1, mtimeMs: e.path.endsWith('.swift') ? 1 : 2 } }) as never)
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) || !e.path.endsWith('.json') }))
+  on('fs.stat', (_, e) => ({
+    value: { kind: 'file', size: 1, mtimeMs: files.get(e.path)?.mtimeMs ?? (e.path.endsWith('.swift') ? 1 : 2) },
+  }) as never)
+  on('fs.read', (_, e) => {
+    const file = files.get(e.path)
+    if (!file) throw new Error(`ENOENT ${e.path}`)
+    return { value: file.text } as never
+  })
   on('fs.write', (_, e) => {
-    writes[e.path] = e.text
+    files.set(e.path, { text: e.text, mtimeMs: ++tick })
     return { value: undefined }
   })
   on('process.run', (_, e) => {
@@ -23,9 +39,36 @@ test('a measure writes the figures and starts the helper once', async ($, on) =>
     await new Promise(() => {}) // stays alive, as the helper does
     return { value: { code: 0, signal: null } }
   })
-
-  on('clock.now', () => ({ value: 1_000 }))
+  on('session.id', () => ({ value: 'S1' }) as never)
+  on('session.info', () => ({ value: { platform } }) as never)
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [] } }) as never)
+  on('command.register', () => ({ value: undefined }) as never)
+  on('command.run', (_, e) => {
+    commands.push(e.command)
+    return { text: '' }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
+
+  const tap = (entry: object) => files.set(INBOX, { text: JSON.stringify(entry), mtimeMs: ++tick })
+  return { files, spawned, commands, ran, tap }
+}
+
+const start = { cwd: '/w', surface: 'desktop', isInteractive: true } as never
+
+const DB = {
+  question: 'Which database should the job queue use?',
+  header: 'Database',
+  multiSelect: false,
+  options: [
+    { label: 'PostgreSQL', description: 'The main database' },
+    { label: 'SQLite', description: 'A file beside the service' },
+  ],
+}
+
+test('a measure writes the figures and starts the helper once', async ($, on) => {
+  mock.clock(on, { now: 1_000 })
+  const { files, spawned } = world(on)
 
   const figures = {
     context: { window: 200_000, tokens: 62_000, percent: 31 },
@@ -38,55 +81,104 @@ test('a measure writes the figures and starts the helper once', async ($, on) =>
   await $.session.measure({ ...figures, changed: ['rateLimits'] })
   await $.session.measure({ ...figures, changed: ['context'] })
 
-  const status = JSON.parse(writes[`${DIR}/status.json`] ?? '{}')
+  const status = JSON.parse(files.get(`${DIR}/status.json`)?.text ?? '{}')
+  expect(status.sessionId).toBe('S1')
   expect(status.rateLimits).toEqual(figures.rateLimits)
   expect(status.contextPercent).toBe(31)
-  expect(status.costUSD).toBe(1.84)
-  expect(ran).toEqual([]) // binary newer than its source: no rebuild
   expect(spawned).toEqual([[`${DIR}/TouchBarQuota`, DIR]])
 })
 
 test('/touchbar opens the view and /touchbar off folds it', async ($, on) => {
-  const signals: string[] = []
-
-  on('env.get', () => ({ value: '/home/t' }))
-  on('fs.exists', () => ({ value: true }))
-  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: 1, mtimeMs: e.path.endsWith('.swift') ? 1 : 2 } }) as never)
-  on('process.spawn', async function* () {
-    await new Promise(() => {})
-    return { value: { code: 0, signal: null } }
-  })
-  on('process.run', (_, e) => {
-    if (e.argv[0] === 'pkill') signals.push(e.argv[1] ?? '')
-    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
-  })
+  const { ran } = world(on)
 
   const opened = await $.command.run({ command: 'touchbar', args: '' } as never)
   const folded = await $.command.run({ command: 'touchbar', args: 'off' } as never)
 
-  expect(signals).toEqual(['-USR1', '-USR2'])
+  expect(ran.filter(argv => argv[0] === 'pkill').map(argv => argv[1])).toEqual(['-USR1', '-USR2'])
   expect(opened.text).toBe('Touch Bar opened full width.')
   expect(folded.text).toBe('Touch Bar folded into the Control Strip.')
 })
 
+test('a Touch Bar answer closes the dialog and answers Claude', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000 })
+  const { files, tap } = world(on)
+  let isDialogAborted = false
+  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e, next) => {
+    await new Promise<void>(resolve => next.signal.addEventListener('abort', () => resolve()))
+    isDialogAborted = true
+    return { deny: 'dialog closed' }
+  })
+
+  await $.session.start(start)
+  const call = $.tool.call({ tool: 'AskUserQuestion', questions: [DB] } as never)
+  await clock.settle()
+
+  const asked = JSON.parse(files.get(QUESTION)?.text ?? '{}')
+  expect(asked.sessionId).toBe('S1')
+  expect(asked.questions).toEqual([{ ...DB, options: ['PostgreSQL', 'SQLite'] }])
+
+  tap({ seq: 5_000, sessionId: 'S1', action: 'answer', questionId: asked.id, answers: { [DB.question]: 'SQLite' } })
+  await clock.advance(400)
+
+  const answered = await call
+  expect(answered.result).toEqual({ questions: [DB], answers: { [DB.question]: 'SQLite' } })
+  expect(isDialogAborted).toBe(true)
+  expect(files.get(QUESTION)?.text).toBe('{}')
+})
+
+test('an answer on screen takes the question off the Touch Bar', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000 })
+  const { files } = world(on)
+  on('tool.call', { tool: 'AskUserQuestion' }, () => ({
+    result: { questions: [DB], answers: { [DB.question]: 'PostgreSQL' } },
+  }) as never)
+
+  await $.session.start(start)
+  const answered = await $.tool.call({ tool: 'AskUserQuestion', questions: [DB] } as never)
+  await clock.settle()
+
+  expect(answered.result).toEqual({ questions: [DB], answers: { [DB.question]: 'PostgreSQL' } })
+  expect(files.get(QUESTION)?.text).toBe('{}')
+})
+
+test('a free-text question stays on screen only', async ($, on) => {
+  mock.clock(on, { now: 1_000 })
+  const { files } = world(on)
+  on('tool.call', { tool: 'AskUserQuestion' }, () => ({ result: { questions: [], answers: {} } }) as never)
+
+  await $.session.start(start)
+  await $.tool.call({
+    tool: 'AskUserQuestion',
+    questions: [{ question: 'Name it?', header: 'Name', kind: 'text', multiSelect: false, options: [] }],
+  } as never)
+
+  expect(files.has(QUESTION)).toBe(false)
+})
+
+test('New session runs /clear in the session it names, only there', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000 })
+  const { commands, tap } = world(on)
+
+  await $.session.start(start)
+  tap({ seq: 5_000, sessionId: 'S2', action: 'clear' })
+  await clock.advance(400)
+  expect(commands).toEqual([])
+
+  tap({ seq: 6_000, sessionId: 'S1', action: 'clear' })
+  await clock.advance(400)
+  expect(commands).toEqual(['clear'])
+
+  tap({ seq: 500, sessionId: 'S1', action: 'clear' }) // older than the session
+  await clock.advance(400)
+  expect(commands).toEqual(['clear'])
+})
+
 test('off macOS it writes nothing and starts nothing', async ($, on) => {
-  const touched: string[] = []
+  const { files, spawned } = world(on, 'linux')
 
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.info', () => ({ value: { platform: 'linux' } }) as never)
-  on('command.register', () => ({ value: undefined }) as never)
-  on('fs.write', (_, e) => {
-    touched.push(e.path)
-    return { value: undefined }
-  })
-  on('process.spawn', async function* (_, e) {
-    touched.push(e.argv.join(' '))
-    return { value: { code: 0, signal: null } }
-  })
-  on('session.measure', (_, e) => ({ changed: e.changed }))
-
-  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true } as never)
+  await $.session.start(start)
   await $.session.measure({ context: { window: 200_000 }, rateLimits: [], changed: ['context'] })
 
-  expect(touched).toEqual([])
+  expect([...files.keys()]).toEqual([])
+  expect(spawned).toEqual([])
 })

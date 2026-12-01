@@ -1,8 +1,11 @@
-// TouchBarQuota — shows Claude Code usage (rate-limit windows, context, cost)
-// in the Mac Touch Bar's Control Strip. Tap the item for a detailed view.
+// TouchBarQuota — shows Claude Code usage (rate-limit windows, context) on the
+// Mac Touch Bar, starts a new conversation, and answers Claude's questions.
 //
-// It reads <dir>/status.json, written by the touchbar-quota mod, and refreshes
-// once a second. One instance at a time (flock on <dir>/helper.lock).
+// Files in <dir>, shared with the touchbar-quota mod:
+//   status.json    the figures, written by the mod at each measure (read here)
+//   question.json  a question Claude is asking, written by the mod (read here)
+//   inbox.json     what the person tapped: an answer or /clear (written here)
+// One instance at a time (flock on <dir>/helper.lock).
 //
 // The Control Strip and system-modal Touch Bar use private AppKit/DFRFoundation
 // calls (the ones MTMR and Pock use), looked up at runtime: nothing to link.
@@ -16,6 +19,8 @@ let dir = CommandLine.arguments.count > 1
   ? CommandLine.arguments[1]
   : NSHomeDirectory() + "/.claude/touchbar-quota"
 let statusPath = dir + "/status.json"
+let questionPath = dir + "/question.json"
+let inboxPath = dir + "/inbox.json"
 
 try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
 let lockFd = open(dir + "/helper.lock", O_CREAT | O_RDWR, 0o644)
@@ -68,8 +73,8 @@ private func presentSystemModal(_ bar: NSTouchBar, trayId: NSTouchBarItem.Identi
   }
 }
 
-private func minimizeSystemModal(_ bar: NSTouchBar) {
-  for name in ["minimizeSystemModalTouchBar:", "minimizeSystemModalFunctionBar:"] {
+private func callModal(_ names: [String], _ bar: NSTouchBar) {
+  for name in names {
     let sel = NSSelectorFromString(name)
     if NSTouchBar.responds(to: sel) {
       _ = (NSTouchBar.self as AnyObject).perform(sel, with: bar)
@@ -78,7 +83,15 @@ private func minimizeSystemModal(_ bar: NSTouchBar) {
   }
 }
 
-// MARK: - Status
+private func minimizeSystemModal(_ bar: NSTouchBar) {
+  callModal(["minimizeSystemModalTouchBar:", "minimizeSystemModalFunctionBar:"], bar)
+}
+
+private func dismissSystemModal(_ bar: NSTouchBar) {
+  callModal(["dismissSystemModalTouchBar:", "dismissSystemModalFunctionBar:"], bar)
+}
+
+// MARK: - Files
 
 struct Limit: Decodable {
   let kind: String
@@ -88,17 +101,42 @@ struct Limit: Decodable {
 
 struct Status: Decodable {
   let updatedAt: Double?
+  let sessionId: String?
   let rateLimits: [Limit]?
   let contextPercent: Double?
   let costUSD: Double?
-  let model: String?
 
   func limit(_ kind: String) -> Limit? { rateLimits?.first { $0.kind == kind } }
 }
 
-func loadStatus() -> Status? {
-  guard let data = FileManager.default.contents(atPath: statusPath) else { return nil }
-  return try? JSONDecoder().decode(Status.self, from: data)
+struct Question: Decodable {
+  let question: String
+  let header: String
+  let multiSelect: Bool?
+  let options: [String]
+}
+
+struct QuestionSet: Decodable {
+  let id: String?
+  let sessionId: String?
+  let questions: [Question]?
+}
+
+func readJSON<T: Decodable>(_ type: T.Type, _ path: String) -> T? {
+  guard let data = FileManager.default.contents(atPath: path) else { return nil }
+  return try? JSONDecoder().decode(T.self, from: data)
+}
+
+func mtime(_ path: String) -> Date? {
+  (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+}
+
+// What the person tapped, for the mod of the session it names.
+func writeInbox(_ fields: [String: Any]) {
+  var entry = fields
+  entry["seq"] = (Date().timeIntervalSince1970 * 1000).rounded()
+  guard let data = try? JSONSerialization.data(withJSONObject: entry) else { return }
+  try? data.write(to: URL(fileURLWithPath: inboxPath), options: .atomic)
 }
 
 private let isoFrac: ISO8601DateFormatter = {
@@ -111,15 +149,15 @@ private let isoPlain = ISO8601DateFormatter()
 // MARK: - Strings (French when macOS is, English otherwise; TOUCHBAR_QUOTA_LANG overrides)
 
 struct Strings {
-  let fiveHour, sevenDay, spend, context, session, day, reset: String
+  let fiveHour, sevenDay, spend, context, day, reset, newSession, confirm, ok: String
   static let current: Strings = {
     let lang = ProcessInfo.processInfo.environment["TOUCHBAR_QUOTA_LANG"]
       ?? Locale.preferredLanguages.first ?? "en"
     return lang.hasPrefix("fr")
-      ? Strings(fiveHour: "5 h", sevenDay: "7 j", spend: "Budget", context: "Contexte",
-                session: "Session", day: "j", reset: "reset")
-      : Strings(fiveHour: "5 h", sevenDay: "7 d", spend: "Spend", context: "Context",
-                session: "Session", day: "d", reset: "reset")
+      ? Strings(fiveHour: "5 h", sevenDay: "7 j", spend: "Budget", context: "Contexte", day: "j",
+                reset: "reset", newSession: "＋ Nouvelle session", confirm: "Retoucher pour /clear", ok: "Valider")
+      : Strings(fiveHour: "5 h", sevenDay: "7 d", spend: "Spend", context: "Context", day: "d",
+                reset: "reset", newSession: "＋ New session", confirm: "Tap again to /clear", ok: "Done")
   }()
 }
 let L = Strings.current
@@ -146,6 +184,16 @@ func num(_ p: Double?) -> String { p.map { "\(Int($0.rounded()))" } ?? "—" }
 func pct(_ p: Double?) -> String {
   guard let p else { return "—" }
   return p >= 10 || p == p.rounded() ? "\(Int(p.rounded()))%" : String(format: "%.1f%%", p)
+}
+
+let claudeOrange = NSColor(red: 0.85, green: 0.47, blue: 0.34, alpha: 1)
+let quietGray = NSColor(white: 0.22, alpha: 1)
+
+func button(_ title: String, _ target: AnyObject, _ action: Selector, bezel: NSColor = quietGray) -> NSButton {
+  let b = NSButton(title: title, target: target, action: action)
+  b.bezelColor = bezel
+  b.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+  return b
 }
 
 // MARK: - Meter view (one figure with a fill bar)
@@ -207,6 +255,7 @@ final class MeterView: NSView {
 final class Controller: NSObject, NSTouchBarDelegate {
   static let trayId = NSTouchBarItem.Identifier("com.claude.mod.touchbar-quota.tray")
   static let mainId = NSTouchBarItem.Identifier("com.claude.mod.touchbar-quota.main")
+  static let questionId = NSTouchBarItem.Identifier("com.claude.mod.touchbar-quota.question")
   // The whole bar's width right of Esc, in points (Control Strip hidden).
   static let contentWidth: CGFloat = {
     let env = ProcessInfo.processInfo.environment["TOUCHBAR_QUOTA_WIDTH"]
@@ -215,15 +264,22 @@ final class Controller: NSObject, NSTouchBarDelegate {
 
   let trayItem = NSCustomTouchBarItem(identifier: Controller.trayId)
   let trayButton = NSButton(title: "Claude", target: nil, action: nil)
-  let five = MeterView(), seven = MeterView(), context = MeterView(), cost = MeterView()
-  lazy var modalBar: NSTouchBar = {
+  let five = MeterView(), seven = MeterView(), context = MeterView()
+  lazy var newSession = button(L.newSession, self, #selector(newSessionTapped))
+  let questionHost = NSStackView()
+
+  lazy var modalBar = makeBar(Self.mainId)
+  lazy var questionBar = makeBar(Self.questionId)
+
+  private func makeBar(_ id: NSTouchBarItem.Identifier) -> NSTouchBar {
     let bar = NSTouchBar()
     bar.delegate = self
-    bar.defaultItemIdentifiers = [Self.mainId]
+    bar.defaultItemIdentifiers = [id]
     return bar
-  }()
+  }
 
-  private var lastMtime: Date?
+  private var statusMtime: Date?
+  private var questionMtime: Date?
   private var status: Status?
 
   func start() {
@@ -236,15 +292,20 @@ final class Controller: NSObject, NSTouchBarDelegate {
     showCloseBoxWhenFrontMost(true)
 
     tick()
-    Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+    Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
     // Open straight away, full width.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.openDetails() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+      guard let self, self.asking == nil else { return }
+      self.openDetails()
+    }
   }
 
   func stop() {
     setControlStripPresence(Self.trayId, false)
     removeSystemTrayItem(trayItem)
   }
+
+  // MARK: Full view and Control Strip
 
   private(set) var isOpen = false
 
@@ -271,14 +332,173 @@ final class Controller: NSObject, NSTouchBarDelegate {
     setControlStripPresence(Self.trayId, true)
   }
 
+  // MARK: New session (/clear), two taps
+
+  private var isClearArmed = false
+
+  @objc func newSessionTapped() {
+    guard isClearArmed else {
+      isClearArmed = true
+      newSession.title = L.confirm
+      newSession.bezelColor = .systemRed
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.disarmClear() }
+      return
+    }
+    writeInbox(["action": "clear", "sessionId": status?.sessionId ?? ""])
+    disarmClear()
+  }
+
+  private func disarmClear() {
+    isClearArmed = false
+    newSession.title = L.newSession
+    newSession.bezelColor = quietGray
+  }
+
+  // MARK: Claude's questions
+
+  private var asking: QuestionSet?
+  private var askingIndex = 0
+  private var answers: [String: String] = [:]
+  private var picked: [String] = []
+  private var wasOpenBeforeAsking = false
+  private var handled = Set<String>()
+
+  private func begin(_ set: QuestionSet) {
+    asking = set
+    askingIndex = 0
+    autoTapped = -1
+    answers = [:]
+    picked = []
+    if !questionBarShown { wasOpenBeforeAsking = isOpen }
+    renderQuestion()
+    presentSystemModal(questionBar, trayId: Self.trayId)
+    questionBarShown = true
+  }
+
+  private var questionBarShown = false
+  private var autoTapped = -1 // test builds: the step already tapped
+
+  // Back to what was there before the question.
+  private func finish() {
+    if let id = asking?.id { handled.insert(id) }
+    asking = nil
+    guard questionBarShown else { return }
+    questionBarShown = false
+    dismissSystemModal(questionBar)
+    if wasOpenBeforeAsking {
+      openDetails()
+    } else {
+      isOpen = false
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.reattachTray() }
+    }
+  }
+
+  private func renderQuestion() {
+    guard let set = asking, let qs = set.questions, askingIndex < qs.count else { return }
+    let q = qs[askingIndex]
+    questionHost.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+    let step = qs.count > 1 ? "  \(askingIndex + 1)/\(qs.count)" : ""
+    let header = button("✳︎ \(q.header)\(step)", self, #selector(dismissQuestion), bezel: claudeOrange)
+    header.setContentHuggingPriority(.required, for: .horizontal)
+
+    let label = NSTextField(wrappingLabelWithString: q.question)
+    label.font = .systemFont(ofSize: 11, weight: .regular)
+    label.textColor = NSColor.white.withAlphaComponent(0.85)
+    label.maximumNumberOfLines = 2
+    label.lineBreakMode = .byTruncatingTail
+    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    label.setContentHuggingPriority(.init(1), for: .horizontal)
+
+    var views: [NSView] = [header, label]
+    var options: [NSButton] = []
+    for option in q.options {
+      let b = button(option, self, #selector(optionTapped(_:)))
+      b.identifier = NSUserInterfaceItemIdentifier(option)
+      if picked.contains(option) { b.bezelColor = claudeOrange }
+      b.setContentHuggingPriority(.required, for: .horizontal)
+      b.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
+      options.append(b)
+    }
+    views += options as [NSView]
+    if q.multiSelect == true {
+      views.append(button("✓ \(L.ok)", self, #selector(confirmPicks), bezel: .systemBlue))
+    }
+    views.append(button("✕", self, #selector(dismissQuestion)))
+
+    views.forEach { questionHost.addArrangedSubview($0) }
+
+    #if DEBUG
+    // Test builds only: TOUCHBAR_QUOTA_TAP="SQLite;Tests,CI" taps those options, one step each.
+    let taps = (ProcessInfo.processInfo.environment["TOUCHBAR_QUOTA_TAP"] ?? "").split(separator: ";")
+    if askingIndex < taps.count && autoTapped != askingIndex {
+      autoTapped = askingIndex
+      let wanted = taps[askingIndex].split(separator: ",").map(String.init)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+        for name in wanted { options.first { $0.title == name }?.performClick(nil) }
+        if q.multiSelect == true { self?.confirmPicks() }
+      }
+    }
+    #endif
+  }
+
+  @objc func optionTapped(_ sender: NSButton) {
+    guard let set = asking, let qs = set.questions, askingIndex < qs.count,
+          let option = sender.identifier?.rawValue else { return }
+    if qs[askingIndex].multiSelect == true {
+      if let i = picked.firstIndex(of: option) { picked.remove(at: i) } else { picked.append(option) }
+      renderQuestion()
+      return
+    }
+    record(option)
+  }
+
+  @objc func confirmPicks() {
+    guard !picked.isEmpty, let qs = asking?.questions else { return }
+    // Keep the options' own order, comma-separated, as the dialog answers.
+    let order = qs[askingIndex].options
+    record(picked.sorted { order.firstIndex(of: $0)! < order.firstIndex(of: $1)! }.joined(separator: ", "))
+  }
+
+  private func record(_ answer: String) {
+    guard let set = asking, let qs = set.questions else { return }
+    answers[qs[askingIndex].question] = answer
+    askingIndex += 1
+    picked = []
+    if askingIndex < qs.count {
+      renderQuestion()
+      return
+    }
+    writeInbox(["action": "answer", "sessionId": set.sessionId ?? "", "questionId": set.id ?? "", "answers": answers])
+    finish()
+  }
+
+  // ✕ or the header: leave the question to the dialog on screen.
+  @objc func dismissQuestion() { finish() }
+
+  // MARK: Polling
+
   private func tick() {
     // The engine that spawned us is gone: leave the Touch Bar clean.
     if getppid() == 1 { stop(); exit(0) }
-    let mtime = (try? FileManager.default.attributesOfItem(atPath: statusPath))?[.modificationDate] as? Date
-    if mtime != lastMtime {
-      lastMtime = mtime
-      status = loadStatus()
+
+    let sm = mtime(statusPath)
+    if sm != statusMtime {
+      statusMtime = sm
+      status = readJSON(Status.self, statusPath)
     }
+
+    let qm = mtime(questionPath)
+    if qm != questionMtime {
+      questionMtime = qm
+      let set = readJSON(QuestionSet.self, questionPath)
+      if let set, let id = set.id, !id.isEmpty, !(set.questions ?? []).isEmpty {
+        if id != asking?.id && !handled.contains(id) { begin(set) }
+      } else if asking != nil {
+        finish() // answered on screen, or the call ended
+      }
+    }
+
     refresh()
   }
 
@@ -320,28 +540,36 @@ final class Controller: NSObject, NSTouchBarDelegate {
     }
     context.update(title: L.context, value: pct(s?.contextPercent), detail: nil,
                    fraction: s?.contextPercent.map { $0 / 100 }, tint: color(for: s?.contextPercent))
-    cost.update(title: L.session, value: s?.costUSD.map { String(format: "$%.2f", $0) } ?? "—",
-                detail: nil, fraction: nil, tint: .secondaryLabelColor)
   }
 
+  // MARK: Touch Bar items
+
   func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
-    guard id == Self.mainId else { return nil }
-    let title = NSButton(title: "✳︎ Claude", target: self, action: #selector(closeDetails))
-    title.bezelColor = NSColor(red: 0.85, green: 0.47, blue: 0.34, alpha: 1)
-    title.setContentHuggingPriority(.required, for: .horizontal)
-
-    // Title, then the four meters sharing the rest of the bar equally.
-    let stack = NSStackView(views: [title, five, seven, context, cost])
-    stack.orientation = .horizontal
-    stack.spacing = 6
-    stack.distribution = .fill
-    for meter in [seven, context, cost] {
-      meter.widthAnchor.constraint(equalTo: five.widthAnchor).isActive = true
-    }
-    stack.widthAnchor.constraint(equalToConstant: Self.contentWidth).isActive = true
-
     let item = NSCustomTouchBarItem(identifier: id)
-    item.view = stack
+    switch id {
+    case Self.mainId:
+      let title = button("✳︎ Claude", self, #selector(closeDetails), bezel: claudeOrange)
+      title.setContentHuggingPriority(.required, for: .horizontal)
+
+      // Title, then three meters and the New session button sharing the rest.
+      let stack = NSStackView(views: [title, five, seven, context, newSession])
+      stack.orientation = .horizontal
+      stack.spacing = 6
+      stack.distribution = .fill
+      for view in [seven, context, newSession] as [NSView] {
+        view.widthAnchor.constraint(equalTo: five.widthAnchor).isActive = true
+      }
+      stack.widthAnchor.constraint(equalToConstant: Self.contentWidth).isActive = true
+      item.view = stack
+    case Self.questionId:
+      questionHost.orientation = .horizontal
+      questionHost.spacing = 6
+      questionHost.distribution = .fill
+      questionHost.widthAnchor.constraint(equalToConstant: Self.contentWidth).isActive = true
+      item.view = questionHost
+    default:
+      return nil
+    }
     return item
   }
 }
