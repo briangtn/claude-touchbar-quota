@@ -1,0 +1,10 @@
+{
+  "name": "claude-touchbar-quota",
+  "private": true,
+  "description": "Scripts for the touchbar-quota Claude Code mod; the mod itself needs no install.",
+  "scripts": {
+    "validate": "claude plugin validate .",
+    "test": "claude plugin test .",
+    "build:helper": "xcrun swiftc -O helper/TouchBarQuota.swift -o ~/.claude/touchbar-quota/TouchBarQuota"
+  }
+}
