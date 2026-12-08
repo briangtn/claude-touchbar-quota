@@ -1,0 +1,19 @@
+{
+  "name": "claude-touchbar-quota",
+  "owner": {
+    "name": "briangtn",
+    "url": "https://github.com/briangtn"
+  },
+  "metadata": {
+    "description": "Claude's quotas, a New session button and Claude's questions on the MacBook Pro Touch Bar"
+  },
+  "plugins": [
+    {
+      "name": "touchbar-quota",
+      "source": "./",
+      "description": "Claude's 5-hour and weekly quotas on the MacBook Pro Touch Bar, a New session button, and Claude's questions answered with one tap",
+      "category": "productivity",
+      "homepage": "https://github.com/briangtn/claude-touchbar-quota"
+    }
+  ]
+}

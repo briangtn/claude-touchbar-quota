@@ -22,12 +22,31 @@ Claude Code knows how much of your plan you have burnt: the 5-hour window, the w
 
 ## Install
 
+In Claude Code, one line:
+
+```
+/plugin install touchbar-quota --marketplace briangtn/claude-touchbar-quota
+```
+
+Or in two steps (also from a terminal, with `claude plugin …`):
+
+```
+/plugin marketplace add briangtn/claude-touchbar-quota
+/plugin install touchbar-quota@claude-touchbar-quota
+```
+
+The mod is then loaded in every session, terminal and desktop app alike. Restart open sessions to pick it up. To update: `/plugin marketplace update claude-touchbar-quota`; to remove: `/plugin uninstall touchbar-quota`.
+
+<details>
+<summary><b>From a clone (to hack on it)</b></summary>
+<br>
+
 ```bash
 git clone https://github.com/briangtn/claude-touchbar-quota.git ~/perso/claude-touchbar-quota
 claude --plugin-dir ~/perso/claude-touchbar-quota
 ```
 
-To load it in every session, terminal and desktop app alike, add it to `~/.claude/settings.json` (several mods are separated by `:`):
+To load the clone in every session, add it to `~/.claude/settings.json` (several mods are separated by `:`), and uninstall the marketplace copy so it is not loaded twice:
 
 ```json
 {
@@ -36,6 +55,8 @@ To load it in every session, terminal and desktop app alike, add it to `~/.claud
   }
 }
 ```
+
+</details>
 
 On first start the mod compiles its small native helper with `xcrun swiftc` (a few seconds, a toast tells you), then the Touch Bar switches to the Claude view.
 
